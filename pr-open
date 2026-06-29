@@ -1,0 +1,300 @@
+#!/usr/bin/env bash
+# pr-open — interactive pull request wizard
+# requires: gh (GitHub CLI), fzf
+
+VERSION="1.0.0"
+
+set -euo pipefail
+
+# ── colours ──────────────────────────────────────────────────────────────────
+RED='\033[0;31m'; YELLOW='\033[1;33m'; GREEN='\033[0;32m'
+CYAN='\033[0;36m'; BOLD='\033[1m'; RESET='\033[0m'
+
+# ── helpers ───────────────────────────────────────────────────────────────────
+die()  { echo -e "${RED}error:${RESET} $*" >&2; exit 1; }
+step() { echo -e "\n${CYAN}${BOLD}── $* ${RESET}"; }
+info() { echo -e "${YELLOW}$*${RESET}"; }
+
+check_deps() {
+  command -v gh  >/dev/null 2>&1 || die "'gh' not found. Install: https://cli.github.com"
+  command -v fzf >/dev/null 2>&1 || die "'fzf' not found. Install: brew install fzf"
+  gh auth status >/dev/null 2>&1 || die "Not authenticated. Run: gh auth login"
+}
+
+# Resolve owner/repo from current git remote
+repo_info() {
+  git rev-parse --is-inside-work-tree >/dev/null 2>&1 || die "Not inside a git repository."
+  REPO=$(gh repo view --json nameWithOwner -q .nameWithOwner 2>/dev/null) \
+    || die "Could not resolve GitHub repo. Is a remote set? Try: gh repo set-default"
+  OWNER="${REPO%%/*}"
+  REPONAME="${REPO##*/}"
+  CURRENT_BRANCH=$(git rev-parse --abbrev-ref HEAD)
+  BASE_BRANCH=$(gh repo view --json defaultBranchRef -q .defaultBranchRef.name)
+}
+
+# ── step 1: title ─────────────────────────────────────────────────────────────
+get_title() {
+  step "Step 1/6 — PR Title"
+  while true; do
+    read -rp "Title: " PR_TITLE
+    [[ -n "$PR_TITLE" ]] && break
+    info "Title cannot be empty."
+  done
+}
+
+# Open $EDITOR on a prefilled temp file; caller reads the file after.
+# Usage: editor_input <tmpfile> <hint text>
+editor_input() {
+  local tmpfile="$1" hint="$2"
+  printf '%s\n' "$hint" > "$tmpfile"
+  # Redirect to /dev/tty so the editor gets a real terminal even inside subshells
+  "${EDITOR:-vi}" "$tmpfile" </dev/tty >/dev/tty
+  # Strip the hint comment line in-place
+  sed -i '' '/^# /d' "$tmpfile"
+}
+
+# Walk the user through the default template fields interactively
+fill_default_template() {
+  info "Filling in the default PR template — press Enter to open editor where shown."
+
+  # 1. Description (editor)
+  echo -e "\n${BOLD}[1/6] Description${RESET} — describe your changes (editor will open)"
+  read -rp "Press Enter to open editor..."
+  _tmpfile=$(mktemp /tmp/pr-field-XXXXXX.md)
+  editor_input "$_tmpfile" "# Describe your changes below (delete this line before saving)"
+  FIELD_DESC=$(cat "$_tmpfile"); rm -f "$_tmpfile"
+
+  # 2. QA (editor)
+  echo -e "\n${BOLD}[2/6] QA${RESET} — steps to test the changes (editor will open, leave blank if N/A)"
+  read -rp "Press Enter to open editor..."
+  _tmpfile=$(mktemp /tmp/pr-field-XXXXXX.md)
+  editor_input "$_tmpfile" "# Describe the steps to test your changes (delete this line before saving)"
+  FIELD_QA=$(cat "$_tmpfile"); rm -f "$_tmpfile"
+
+  # 3. Projects involved (inline)
+  echo -e "\n${BOLD}[3/6] Projects Involved${RESET} — e.g. SAG, PP"
+  read -rp "Projects: " FIELD_PROJECTS
+  FIELD_PROJECTS="${FIELD_PROJECTS:-N/A}"
+
+  # 4. Regression level (choice)
+  echo -e "\n${BOLD}[4/6] Regression Level${RESET}"
+  echo "  1) Level 1 — Nothing was touched"
+  echo "  2) Level 2 — Regression check"
+  echo "  3) Level 3 — Deep regression"
+  while true; do
+    read -rp "Choice [1-3]: " rl
+    case "$rl" in
+      1) FIELD_REGRESSION="Level 1 (Nothing was touched)"; break ;;
+      2) FIELD_REGRESSION="Level 2 (Regression check)"; break ;;
+      3) FIELD_REGRESSION="Level 3 (Deep regression)"; break ;;
+      *) info "Enter 1, 2, or 3." ;;
+    esac
+  done
+
+  # 5. Locales (inline)
+  echo -e "\n${BOLD}[5/6] Locales${RESET} — comma-separated (e.g. English, German)"
+  read -rp "Locales: " FIELD_LOCALES
+  FIELD_LOCALES="${FIELD_LOCALES:-All locales}"
+
+  # 6. Automated Coverage (inline)
+  echo -e "\n${BOLD}[6/6] Automated Coverage${RESET} — what was added/changed, or why no tests"
+  read -rp "Coverage: " FIELD_COVERAGE
+  FIELD_COVERAGE="${FIELD_COVERAGE:-N/A}"
+
+  # Assemble the filled template
+  PR_BODY="# Description
+
+${FIELD_DESC}
+
+**How to test**
+
+${FIELD_QA}
+
+## QA
+
+### Projects involved
+${FIELD_PROJECTS}
+
+### Regression Level
+${FIELD_REGRESSION}
+
+## Locales
+${FIELD_LOCALES}
+
+## Automated Coverage
+${FIELD_COVERAGE}"
+}
+
+# ── step 2: description ───────────────────────────────────────────────────────
+get_description() {
+  step "Step 2/6 — Description"
+  echo "  1) Use default template"
+  echo "  2) Load from a Markdown file"
+  echo "  3) Write freehand (opens \$EDITOR)"
+  while true; do
+    read -rp "Choice [1-3]: " choice
+    case "$choice" in
+      1)
+        fill_default_template
+        break ;;
+      2)
+        while true; do
+          read -rp "Path to .md file: " md_path
+          md_path="${md_path/#\~/$HOME}"          # expand ~
+          [[ "$md_path" == *.md ]] || { info "Only .md files accepted."; continue; }
+          [[ -f "$md_path" ]]      || { info "File not found: $md_path"; continue; }
+          PR_BODY=$(cat "$md_path")
+          break
+        done
+        break ;;
+      3)
+        TMPFILE=$(mktemp /tmp/pr-body-XXXXXX.md)
+        # ponytail: trap ensures temp file is cleaned up even on ctrl-c
+        trap "rm -f $TMPFILE" EXIT
+        "${EDITOR:-vi}" "$TMPFILE"
+        PR_BODY=$(cat "$TMPFILE")
+        rm -f "$TMPFILE"; trap - EXIT
+        break ;;
+      *) info "Enter 1, 2, or 3." ;;
+    esac
+  done
+}
+
+# ── step 3: assignees ─────────────────────────────────────────────────────────
+get_assignees() {
+  step "Step 3/6 — Assign Users"
+  echo "  1) Pick from repo collaborators (multi-select, Tab to mark)"
+  echo "  2) Enter usernames manually"
+  while true; do
+    read -rp "Choice [1-2]: " choice
+    case "$choice" in
+      1)
+        # ponytail: /collaborators needs push access; fall back to contributors if empty
+        USERS=$(gh api "repos/$REPO/collaborators" --paginate -q '.[].login' 2>/dev/null \
+              | sort -u)
+        [[ -n "$USERS" ]] || USERS=$(gh api "repos/$REPO/contributors" --paginate \
+                                       -q '.[].login' 2>/dev/null | sort -u)
+        [[ -n "$USERS" ]] || die "Could not fetch collaborator list."
+        SELECTED=$(echo "$USERS" \
+          | fzf --multi --prompt="Assignees (Tab=select, Enter=confirm): " \
+                --header="Select one or more assignees" \
+                --bind "tab:toggle+down")
+        PR_ASSIGNEES=$(echo "$SELECTED" | tr '\n' ',' | sed 's/,$//')
+        break ;;
+      2)
+        read -rp "Usernames (comma-separated): " PR_ASSIGNEES
+        PR_ASSIGNEES=$(echo "$PR_ASSIGNEES" | tr -d ' ')
+        break ;;
+      *) info "Enter 1 or 2." ;;
+    esac
+  done
+}
+
+# ── step 4: labels ────────────────────────────────────────────────────────────
+get_labels() {
+  step "Step 4/6 — Labels"
+  AVAILABLE_LABELS=$(gh label list --repo "$REPO" --limit 100 --json name -q '.[].name' \
+    2>/dev/null | sort)
+  if [[ -z "$AVAILABLE_LABELS" ]]; then
+    info "No labels found for this repo — skipping."
+    PR_LABELS=""
+    return
+  fi
+  echo "  Tab to select multiple, Enter to confirm, Esc to skip."
+  SELECTED=$(echo "$AVAILABLE_LABELS" \
+    | fzf --multi --prompt="Labels (Tab=select, Enter=confirm): " \
+          --header="Select one or more labels (Esc to skip)" \
+          --bind "tab:toggle+down" \
+          --expect=esc 2>/dev/null || true)
+  # fzf --expect=esc: first line is the key pressed
+  KEY=$(echo "$SELECTED" | head -1)
+  if [[ "$KEY" == "esc" ]]; then
+    PR_LABELS=""
+  else
+    PR_LABELS=$(echo "$SELECTED" | tail -n +2 | tr '\n' ',' | sed 's/,$//')
+  fi
+}
+
+# ── step 5: review ────────────────────────────────────────────────────────────
+review_changes() {
+  step "Step 5/6 — Review"
+  {
+    echo -e "\n${BOLD}Title:${RESET}     $PR_TITLE"
+    echo -e "${BOLD}Branch:${RESET}    $CURRENT_BRANCH → $BASE_BRANCH"
+    echo -e "${BOLD}Assignees:${RESET} ${PR_ASSIGNEES:-"(none)"}"
+    echo -e "${BOLD}Labels:${RESET}    ${PR_LABELS:-"(none)"}"
+    echo -e "\n${BOLD}Description:${RESET}"
+    echo "────────────────────────────────────────"
+    echo "$PR_BODY"
+    echo "────────────────────────────────────────"
+    echo -e "\n${BOLD}File changes:${RESET}"
+    # ponytail: --stat gives ±summary without full diff noise
+    git diff --stat "origin/$BASE_BRANCH...HEAD" 2>/dev/null \
+      || git diff --stat HEAD~1 2>/dev/null \
+      || echo "(no diff available)"
+  } | less -R
+}
+
+# ── step 6: open PR ───────────────────────────────────────────────────────────
+open_pr() {
+  step "Step 6/6 — Open Pull Request"
+  echo "  1) Open as a real PR"
+  echo "  2) Open as a Draft PR"
+  echo "  3) Abort"
+  while true; do
+    read -rp "Choice [1-3]: " choice
+    case "$choice" in
+      1|2)
+        DRAFT_FLAG=""
+        [[ "$choice" == "2" ]] && DRAFT_FLAG="--draft"
+
+        # Build assignee/label flags
+        ASSIGNEE_FLAGS=()
+        if [[ -n "$PR_ASSIGNEES" ]]; then
+          IFS=',' read -ra _revs <<< "$PR_ASSIGNEES"
+          for r in "${_revs[@]}"; do
+            ASSIGNEE_FLAGS+=(--assignee "$r")
+          done
+        fi
+
+        LABEL_FLAGS=()
+        if [[ -n "$PR_LABELS" ]]; then
+          IFS=',' read -ra _labs <<< "$PR_LABELS"
+          for l in "${_labs[@]}"; do
+            LABEL_FLAGS+=(--label "$l")
+          done
+        fi
+
+        echo ""
+        gh pr create \
+          --title "$PR_TITLE" \
+          --body  "$PR_BODY" \
+          --base  "$BASE_BRANCH" \
+          --head  "$CURRENT_BRANCH" \
+          $DRAFT_FLAG \
+          "${ASSIGNEE_FLAGS[@]+"${ASSIGNEE_FLAGS[@]}"}" \
+          "${LABEL_FLAGS[@]+"${LABEL_FLAGS[@]}"}"
+
+        echo -e "\n${GREEN}${BOLD}✓ Done!${RESET}"
+        break ;;
+      3) info "Aborted."; exit 0 ;;
+      *) info "Enter 1, 2, or 3." ;;
+    esac
+  done
+}
+
+# ── main ──────────────────────────────────────────────────────────────────────
+main() {
+  [[ "${1:-}" == "--version" ]] && { echo "pr-open $VERSION"; exit 0; }
+  check_deps
+  repo_info
+  echo -e "\n${BOLD}Opening PR for:${RESET} $REPO  (${CURRENT_BRANCH} → ${BASE_BRANCH})"
+  get_title
+  get_description
+  get_assignees
+  get_labels
+  review_changes
+  open_pr
+}
+
+main "$@"
